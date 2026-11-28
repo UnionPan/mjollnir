@@ -111,6 +111,23 @@ def sample_prior(key, n):
     return low + u * (high - low)
 
 
+def in_prior_support(thetas):
+    """
+    Which parameter vectors lie inside the uniform prior's box.
+
+    Args:
+        thetas: (..., 6) natural-scale parameters
+
+    Returns:
+        (...) bool array, False for NaN rows
+    """
+    param_names = ["kappa", "theta", "sigma_v", "rho", "mu", "v0"]
+    low = jnp.array([PRIOR_LOW[name] for name in param_names], dtype=jnp.float32)
+    high = jnp.array([PRIOR_HIGH[name] for name in param_names], dtype=jnp.float32)
+
+    return jnp.all((thetas >= low) & (thetas <= high), axis=-1)
+
+
 # ────────────────────────────────────────────────────────────────────────────
 # Heston simulator
 # ────────────────────────────────────────────────────────────────────────────

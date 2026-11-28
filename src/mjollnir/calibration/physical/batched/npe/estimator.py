@@ -15,7 +15,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from .model import ConditionalMDN
-from .simulate import summary_features
+from .simulate import in_prior_support, summary_features
 from .train import load_npe, sample_posterior
 
 
@@ -48,8 +48,9 @@ def fit_batch(
     1. Load checkpoint (raises FileNotFoundError if missing)
     2. Compute summary features from returns
     3. Sample posterior via trained MDN (4096 samples, seed 0 for reproducibility)
-    4. Compute posterior moments (mean, std) per parameter
-    5. Compute log-likelihood diagnostic: MDN log-density at posterior mean
+    4. Drop the draws outside the prior's box, where the posterior vanishes
+    5. Compute posterior moments (mean, std) per parameter over the kept draws
+    6. Compute log-likelihood diagnostic: MDN log-density at posterior mean
 
     Args:
         returns: (N, T) log-returns
@@ -62,7 +63,9 @@ def fit_batch(
         - kappa, theta, sigma_v, rho, mu, v0: (N,) posterior means
         - kappa_std, theta_std, sigma_v_std, rho_std, mu_std, v0_std: (N,) posterior stds
         - log_likelihood: (N,) MDN log-density at standardized posterior mean (diagnostic)
-        - converged: (N,) bool array (True if checkpoint loaded and features finite)
+        - in_prior_share: (N,) share of the MDN's draws inside the prior's box
+        - converged: (N,) bool array (True if features finite and some draw lies in the box;
+          the moments are NaN otherwise)
         - n_observations: (N,) number of valid observations per asset
 
     Raises:
@@ -103,9 +106,18 @@ def fit_batch(
         n_samples=4096,
     )
 
+    # The prior is uniform on a box, so the posterior vanishes outside it: the MDN's
+    # Gaussian tails leak past it, and through the exp transforms one stray draw
+    # can carry a row's mean far beyond the prior (same truncation as
+    # mjollnir.inference.posterior.fit)
+    inside = in_prior_support(posterior_samples)  # (N, n_samples)
+    n_inside = jnp.sum(inside, axis=1, keepdims=True)  # (N, 1); 0 leaves NaN moments
+    kept = jnp.where(inside[..., None], posterior_samples, 0.0)  # inf * 0 would be NaN
+
     # Compute posterior moments: (N, n_samples, 6) -> (N, 6)
-    posterior_mean = jnp.mean(posterior_samples, axis=1)
-    posterior_std = jnp.std(posterior_samples, axis=1)
+    posterior_mean = jnp.sum(kept, axis=1) / n_inside
+    deviations = jnp.where(inside[..., None], posterior_samples - posterior_mean[:, None, :], 0.0)
+    posterior_std = jnp.sqrt(jnp.sum(deviations**2, axis=1) / n_inside)
 
     # Compute log-likelihood diagnostic: MDN log-density at posterior mean
     # (in standardized unconstrained space)
@@ -148,8 +160,8 @@ def fit_batch(
     # Count valid observations per asset
     n_observations = jnp.sum(mask_jax, axis=-1)
 
-    # Converged: checkpoint loaded (always true here) AND features finite
-    converged = features_finite
+    # Converged: checkpoint loaded (always true here), features finite, and a draw in the box
+    converged = features_finite & (n_inside[:, 0] > 0)
 
     # Build output dictionary
     param_names = ["kappa", "theta", "sigma_v", "rho", "mu", "v0"]
@@ -160,6 +172,7 @@ def fit_batch(
         result[f"{name}_std"] = np.array(posterior_std[:, i], dtype=np.float64)
 
     result["log_likelihood"] = np.array(log_likelihood, dtype=np.float64)
+    result["in_prior_share"] = np.array(jnp.mean(inside, axis=1), dtype=np.float64)
     result["converged"] = np.array(converged, dtype=bool)
     result["n_observations"] = np.array(n_observations, dtype=np.int64)
 
